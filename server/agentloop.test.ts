@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { chatUrl, complete, loadSession, repair, runLoop, askOnce, runCommand, runBuiltin, LoopHttpError, type LoopUsage, type Msg } from './agentloop.ts';
+import { chatUrl, complete, estimate, loadSession, repair, runLoop, askOnce, runCommand, runBuiltin, tokensOf, LoopHttpError, type LoopUsage, type Msg } from './agentloop.ts';
 import { loopEndpoint, loopFunctionName, loopInstructions, loopIntro, loopWindow, _resetLoopWindowCache, ollamaWindow, OLLAMA_LOOP_WINDOW, INSTRUCTIONS_MAX } from './loopturn.ts';
 import { loopGuard, matches, preToolHooks } from './loophooks.ts';
 import { until } from './testuntil.ts';
@@ -483,6 +483,58 @@ test('compaction: a summary cut at its output limit never replaces the conversat
   await s.close();
   assert.equal(n, 0);
   assert.ok(JSON.stringify(s.seen[1].req.messages).includes('Earlier ask 3'));
+});
+
+const asked = (r: Req) => r.messages.some((m) => typeof m.content === 'string' && m.content.includes('The conversation so far'));
+
+test('compaction: the next message knows how full the API said the chat is', async () => {
+  // Ids cost about twice what the estimate says: the turn ends at 900 of 1000, the estimate alone is far below the limit.
+  const s = await fakeServer([{ text: 'one', usage: { prompt: 890, completion: 10 } }, { plain: true, text: 'SUMMARY' }, { text: 'two', usage: { prompt: 200, completion: 5 } }, { text: 'three' }]);
+  const o = { ...base(s.url, 'counted'), contextWindow: 1000 };
+  await runLoop(o, 'first', 'loop-n');
+  assert.deepEqual(loadSession(o.sessionFile, 'x').counted, { messages: 2, tokens: 900 });
+  await runLoop(o, 'second', 'loop-n');
+  assert.deepEqual(s.seen.map((x) => asked(x.req)), [false, true, false], 'summarized before the message goes out');
+  // The summary starts a new count.
+  await runLoop(o, 'third', 'loop-n');
+  await s.close();
+  assert.equal(s.seen.length, 4);
+});
+
+test('compaction: a forked session does not take over the count of the longer chat', () => {
+  const file = path.join(dir, 'forked.json');
+  const messages: Msg[] = [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }];
+  fs.writeFileSync(file, JSON.stringify({ id: 'f', updatedAt: 1, messages, counted: { messages: 6, tokens: 900 } }));
+  assert.equal(loadSession(file, 'x').counted, undefined);
+});
+
+test('compaction: Urdu, Hindi or Chinese in a tool result counts for what it costs', async () => {
+  assert.equal(tokensOf('x'.repeat(400)), 100);
+  assert.equal(tokensOf('Größe, déjà vu, привет'), 6);
+  // Llama 3 counts 121 and 40 tokens; 4 characters a token gave 43 and 16.
+  const urdu = 'ایجنٹ فائل پڑھتا ہے، فنکشن بدلتا ہے اور ٹیسٹ دوبارہ چلاتا ہے۔ اگر کوئی ٹیسٹ ناکام ہو جائے تو وہ غلطی دیکھتا ہے اور دوسرا حل آزماتا ہے، پھر کام مکمل ہونے کی اطلاع دیتا ہے۔';
+  assert.ok(tokensOf(urdu) > 90 && tokensOf(urdu) < 130, String(tokensOf(urdu)));
+  const chinese = '代理读取文件，修改函数，然后再次运行测试。如果某个测试失败，它会查看错误并尝试另一种修复方法，然后再向提出请求的人汇报结果。';
+  assert.ok(tokensOf(chinese) > 35 && tokensOf(chinese) < 60, String(tokensOf(chinese)));
+
+  fs.writeFileSync(path.join(dir, 'zh.txt'), `${chinese}\n`.repeat(20));
+  const read = { calls: [{ name: 'Read', args: { file_path: 'zh.txt' } }], usage: { prompt: 300, completion: 10 } };
+  const s = await fakeServer([read, { plain: true, text: 'SUMMARY' }, { text: 'done' }]);
+  await runLoop({ ...base(s.url, 'zh'), contextWindow: 1000 }, 'Read it', 'loop-zh');
+  await s.close();
+  assert.deepEqual(s.seen.map((x) => asked(x.req)), [false, true, false]);
+});
+
+test('compaction: the text to summarize fits the window in every script', async () => {
+  const file = path.join(dir, 'fit.json');
+  const messages: Msg[] = [];
+  for (let i = 0; i < 12; i++) messages.push({ role: 'user', content: `${i} ${'测试'.repeat(500)}` }, { role: 'assistant', content: 'ok' });
+  fs.writeFileSync(file, JSON.stringify({ id: 'loop-fit', updatedAt: 1, messages }));
+  const s = await fakeServer([{ plain: true, text: 'SUMMARY' }]);
+  await runLoop({ ...base(s.url, 'fit'), contextWindow: 8000 }, '/compact', 'loop-fit');
+  await s.close();
+  const n = estimate(s.seen[0].req.messages);
+  assert.ok(n > 3500 && n < 4500, `about half of the window, not ${n}`);
 });
 
 test('extraBody goes into every request (OpenRouter usage)', async () => {

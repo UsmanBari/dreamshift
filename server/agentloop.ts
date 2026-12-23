@@ -29,7 +29,8 @@ export type Msg =
   | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[]; reasoning_details?: unknown[] }
   | { role: 'tool'; tool_call_id: string; content: string };
 
-export type Session = { id: string; messages: Msg[]; updatedAt: number };
+/** `counted`: the tokens the API counted for the first `messages` messages, with the system prompt and the tools. */
+export type Session = { id: string; messages: Msg[]; updatedAt: number; counted?: { messages: number; tokens: number } };
 
 /** A tool the runner hands in (taskdesk tools, connectors). `name` is the function name the model sees. */
 export type ExternalTool = { name: string; description: string; parameters: Record<string, unknown>; call: (args: Record<string, unknown>) => Promise<ToolResult> };
@@ -122,7 +123,12 @@ export function chatUrl(base: string): string {
 export function loadSession(file: string, id: string): Session {
   try {
     const s = JSON.parse(fs.readFileSync(file, 'utf8')) as Session;
-    if (s && Array.isArray(s.messages)) return { id: s.id || id, messages: repair(s.messages), updatedAt: s.updatedAt ?? 0 };
+    if (s && Array.isArray(s.messages)) {
+      const messages = repair(s.messages);
+      // A count of more messages than the session holds is of the chat it was forked from.
+      const counted = s.counted && s.counted.messages <= messages.length ? { counted: s.counted } : {};
+      return { id: s.id || id, messages, updatedAt: s.updatedAt ?? 0, ...counted };
+    }
   } catch {
     /* a new session */
   }
@@ -767,10 +773,29 @@ export async function runBuiltin(name: string, a: Record<string, unknown>, o: { 
 
 const SUMMARY_SYSTEM = 'You write the handover summary of a coding agent\'s conversation, so the agent can go on with it after the older messages are gone. Keep: the goal and every instruction of the person, decisions made, files changed (paths) and why, commands that matter and their results, what is done, what is still open and the next step. Leave out chatter and full file contents. Plain text, at most about 1500 words.';
 
-/** Rough token count of messages (4 characters a token) when no usage came yet. */
-export const estimate = (messages: Msg[]) => Math.ceil(JSON.stringify(messages).length / 4);
+/** Rough token count of a text the API has not counted yet: 4 characters a token, as in English and code; 1.5 in
+ *  scripts whose letters cost far more (Urdu, Arabic, Hindi, Thai, Chinese, Japanese, Korean) and for emojis. */
+export function tokensOf(text: string): number {
+  let dense = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if ((c >= 0x590 && c < 0x1e00) || c >= 0x2e80) dense++;
+  }
+  return Math.ceil((text.length - dense) / 4 + dense / 1.5);
+}
 
-/** Messages as text for the summary, the oldest cut first when it does not fit. */
+/** Rough token count of messages when no usage came yet. */
+export const estimate = (messages: Msg[]) => tokensOf(JSON.stringify(messages));
+
+/** The tokens the next call takes: what the API counted for the messages it has seen, plus an estimate of the ones
+ *  since. A session it never counted is estimated whole; `fixed`: its system prompt and tools. */
+function contextOf(s: Session, fixed: number): number {
+  const c = s.counted;
+  if (!c) return estimate(s.messages) + fixed;
+  return c.tokens + (c.messages < s.messages.length ? estimate(s.messages.slice(c.messages)) : 0);
+}
+
+/** Messages as text for the summary, at most about `max` tokens: the oldest cut first when it does not fit. */
 function asText(messages: Msg[], max: number): string {
   const parts = messages.map((m) => {
     if (m.role === 'tool') return `[tool result] ${cut(m.content, 2000)}`;
@@ -778,7 +803,8 @@ function asText(messages: Msg[], max: number): string {
     return `[${m.role === 'user' ? 'person' : m.role}] ${m.content}`;
   });
   let text = parts.join('\n\n');
-  if (text.length > max) text = `[… earlier part cut …]\n${text.slice(-max)}`;
+  const size = tokensOf(text);
+  if (size > max) text = `[… earlier part cut …]\n${text.slice(-Math.floor((text.length * max) / size))}`;
   return text;
 }
 
@@ -789,7 +815,7 @@ function asText(messages: Msg[], max: number): string {
 export async function compactSession(o: LoopOptions, s: Session, instructions = ''): Promise<{ before: number; after: number; summary: string } | null> {
   if (s.messages.length < 2) return null;
   // The sizes the chat shows: the whole context, the system prompt (and tools, roughly) included.
-  const fixed = Math.ceil(o.system.length / 4) + 2000;
+  const fixed = tokensOf(o.system) + 2000;
   const before = estimate(s.messages) + fixed;
   let last = -1;
   for (let i = s.messages.length - 1; i >= 0; i--) if (s.messages[i].role === 'user') {
@@ -800,7 +826,7 @@ export async function compactSession(o: LoopOptions, s: Session, instructions = 
   const keepTail = last > 0 && estimate(s.messages.slice(last)) < window * 0.3;
   const head = keepTail ? s.messages.slice(0, last) : s.messages;
   const tail = keepTail ? s.messages.slice(last) : [];
-  const text = asText(head, Math.floor(window * 0.5 * 4));
+  const text = asText(head, window * 0.5);
   const focus = instructions.trim() ? `Focus on: ${instructions.trim()}\n\n` : '';
   const ans = await complete({ ...o, maxTokens: 4000 }, [
     { role: 'system', content: SUMMARY_SYSTEM },
@@ -813,6 +839,7 @@ export async function compactSession(o: LoopOptions, s: Session, instructions = 
   if (!summary || ans.finish === 'length') return null;
   const note: Msg = { role: 'user', content: `[Dreamshift: the earlier part of this conversation was compacted. Its summary:\n${summary}\n]${keepTail ? '' : '\n\nGo on with the task from where the summary ends.'}` };
   s.messages = keepTail ? [note, { role: 'assistant', content: 'Understood.' }, ...tail] : [note];
+  delete s.counted;
   const after = estimate(s.messages) + fixed;
   o.onCompact?.(before, after, summary);
   return { before, after, summary };
@@ -859,8 +886,8 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
   const tools = [...builtins, ...(o.tools ?? [])].map((t) => ({ type: 'function' as const, function: { name: t.name, description: t.description.slice(0, 1024), parameters: t.parameters } }));
   const builtinNames = new Set(builtins.map((t) => t.name));
   // The part of every call compaction cannot shrink: the system prompt and the tools.
-  const fixed = Math.ceil((o.system.length + JSON.stringify(tools).length) / 4);
-  let used = estimate(s.messages) + fixed;
+  const fixed = tokensOf(o.system) + tokensOf(JSON.stringify(tools));
+  let used = contextOf(s, fixed);
   // The messages' size right after the last compaction: the next one only when they grew a tenth of the window since.
   let compactedAt = -Infinity;
   let lastText = '';
@@ -887,7 +914,7 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
       o.onUsage?.(uniqueUsage(ans.usage, `${s.id}:${turn}:${step}`));
       used = ans.usage.prompt + ans.usage.completion;
       o.onContext?.(used, window);
-    } else used = estimate(s.messages) + fixed + Math.ceil(ans.content.length / 4);
+    } else used = estimate(s.messages) + fixed + tokensOf(ans.content);
     const wasCut = ans.finish === 'length';
     // A truncated completion is incomplete even if its tool arguments parse. Drop its calls from the session too.
     const toolCalls = wasCut ? [] : ans.toolCalls;
@@ -898,6 +925,7 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
     // An empty answer without tool calls is not kept: APIs refuse an assistant message without content.
     if (toolCalls.length) s.messages.push({ role: 'assistant', content: ans.content || null, tool_calls: toolCalls, ...reasoning });
     else if (ans.content) s.messages.push({ role: 'assistant', content: ans.content, ...reasoning });
+    if (ans.usage?.prompt) s.counted = { messages: s.messages.length, tokens: used };
     save();
     const thought = thoughtText(ans);
     if (thought) o.onThought?.(thought);
@@ -914,7 +942,7 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
       if (!incoming.length) return false;
       for (const msg of incoming) {
         s.messages.push({ role: 'user', content: msg });
-        used += Math.ceil(msg.length / 4);
+        used += tokensOf(msg);
       }
       save();
       return true;
@@ -948,8 +976,9 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
         result = { text: e instanceof SyntaxError ? `The arguments are not valid JSON (${e.message}). Call the tool again with a JSON object.` : `Error: ${(e as Error).message}`, isError: true };
       }
       o.onTool?.(c.id, display, args, result);
-      s.messages.push({ role: 'tool', tool_call_id: c.id, content: cut(result.isError ? `Error: ${result.text}` : result.text) });
-      used += Math.ceil(Math.min(result.text.length, OUT_MAX) / 4);
+      const content = cut(result.isError ? `Error: ${result.text}` : result.text);
+      s.messages.push({ role: 'tool', tool_call_id: c.id, content });
+      used += tokensOf(content);
       save();
     }
     appendIncoming();
