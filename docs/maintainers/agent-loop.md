@@ -121,7 +121,7 @@ a cut file says so and names the file to read for the rest.
 
 ## Session state
 
-- One JSON file per session: `<data>/loop/<sessionId>.json` (`{id, messages, updatedAt}`, mode 600), written after every
+- One JSON file per session: `<data>/loop/<sessionId>.json` (`{id, messages, updatedAt, counted}`, mode 600), written after every
   step (temp file + rename). The system prompt is not stored; it is built every turn (`loopIntro` + `agentAppend` +
   memory + `LOOP_NOTE`). `loopIntro` names today's date where the person is (Settings `timeZone`, else this computer's).
 - `Task.sessionId` = `loop-<uuid>`, `sessionProvider` = the provider. The runner's handover rules work unchanged: a move
@@ -140,6 +140,9 @@ a cut file says so and names the file to read for the rest.
   `/api/show` says more, never above the trained length), else 32k for LM Studio and 128k for others. A chat's own
   smaller window (`Task.contextWindow`) wins, also as Ollama's `num_ctx`. A looked-up window is kept 12 h; a fallback after a failed lookup (no answer, an error answer) only a
   minute.
+- How full it is: the tokens the API counted for the last call (`counted` in the session file, so the next message knows
+  it too) plus an estimate of what came since (`tokensOf`: 4 characters a token, 1.5 in Urdu, Arabic, Hindi, Chinese and
+  other scripts whose letters cost more). A session the API never counted, or a fork, is estimated whole.
 - Before a step, when the last call used more than 75 % of it and the messages (the call minus the system prompt and
   the tools) are what fills it (over 20 % of the window), at most once per step and again only after the messages grew a
   tenth of the window (also after a summary that came back empty or cut at its output limit, which never
